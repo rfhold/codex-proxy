@@ -1,0 +1,128 @@
+apiVersion: tekton.dev/v1
+kind: PipelineRun
+metadata:
+  name: codex-proxy-tag-release
+  annotations:
+    pipelinesascode.tekton.dev/on-event: "[push]"
+    pipelinesascode.tekton.dev/on-target-branch: "[refs/tags/*]"
+    pipelinesascode.tekton.dev/max-keep-runs: "2"
+    pipelinesascode.tekton.dev/task: "[https://git.holdenitdown.net/rfhold/homelab/raw/branch/main/src/components/tekton-tasks/git-clone.yaml, https://git.holdenitdown.net/rfhold/homelab/raw/branch/main/src/components/tekton-tasks/buildkit-build.yaml, https://git.holdenitdown.net/rfhold/homelab/raw/branch/main/src/components/tekton-tasks/manifest-create.yaml]"
+spec:
+  taskRunTemplate:
+    podTemplate:
+      nodeSelector:
+        kubernetes.io/hostname: apollo
+  params:
+    - name: repo-url
+      value: "{{ repo_url }}"
+    - name: revision
+      value: "{{ revision }}"
+    - name: git-ref
+      value: "{{ source_branch }}"
+    - name: image
+      value: "{{ CONTAINER_REGISTRY }}/rfhold/codex-proxy"
+  pipelineSpec:
+    params:
+      - name: repo-url
+        type: string
+      - name: revision
+        type: string
+      - name: git-ref
+        type: string
+      - name: image
+        type: string
+    workspaces:
+      - name: source
+    tasks:
+      - name: fetch-repository
+        taskRef:
+          apiVersion: tekton.dev/v1
+          kind: Task
+          name: git-clone
+        params:
+          - name: repo-url
+            value: $(params.repo-url)
+          - name: revision
+            value: $(params.revision)
+          - name: git-auth-secret
+            value: "{{ git_auth_secret }}"
+        workspaces:
+          - name: output
+            workspace: source
+
+      - name: resolve-tag
+        runAfter: [fetch-repository]
+        taskSpec:
+          params:
+            - name: git-ref
+              type: string
+          results:
+            - name: tag
+          steps:
+            - name: tag
+              image: alpine:3.21
+              script: |
+                #!/bin/sh
+                set -e
+                TAG="$(params.git-ref)"
+                TAG="${TAG#refs/tags/}"
+                if [ -z "$TAG" ] || [ "$TAG" = "$(params.git-ref)" ]; then
+                  echo "Expected refs/tags/* git ref, got: $(params.git-ref)" >&2
+                  exit 1
+                fi
+                printf "%s" "$TAG" > $(results.tag.path)
+        params:
+          - name: git-ref
+            value: $(params.git-ref)
+
+      - name: build-amd64
+        runAfter: [resolve-tag]
+        taskRef:
+          apiVersion: tekton.dev/v1
+          kind: Task
+          name: buildkit-build
+        params:
+          - name: image
+            value: $(params.image):$(tasks.resolve-tag.results.tag)-amd64
+          - name: buildkit-addr
+            value: "{{ BUILDKIT_AMD64_ADDR }}"
+        workspaces:
+          - name: source
+            workspace: source
+
+      - name: build-arm64
+        runAfter: [resolve-tag]
+        taskRef:
+          apiVersion: tekton.dev/v1
+          kind: Task
+          name: buildkit-build
+        params:
+          - name: image
+            value: $(params.image):$(tasks.resolve-tag.results.tag)-arm64
+          - name: buildkit-addr
+            value: "{{ BUILDKIT_ARM64_ADDR }}"
+        workspaces:
+          - name: source
+            workspace: source
+
+      - name: create-manifest
+        runAfter: [build-amd64, build-arm64]
+        taskRef:
+          apiVersion: tekton.dev/v1
+          kind: Task
+          name: manifest-create
+        params:
+          - name: base-image
+            value: $(params.image)
+          - name: tag
+            value: $(tasks.resolve-tag.results.tag)
+          - name: push-latest
+            value: "false"
+  workspaces:
+    - name: source
+      volumeClaimTemplate:
+        spec:
+          accessModes: ["ReadWriteOnce"]
+          resources:
+            requests:
+              storage: 4Gi
